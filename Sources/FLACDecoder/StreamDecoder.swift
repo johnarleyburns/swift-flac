@@ -14,33 +14,50 @@ import FLACPrimitives
 /// Not `Sendable`: it holds a byte source and running decode state; create one
 /// per stream and use it from a single task.
 public struct FLACStreamDecoder<Source: ByteSource> {
-    private var reader: BitReader<Source>
+    /// The bit reader over the byte source. `internal` so the seek machinery
+    /// (SeekEngine.swift, seekable sources only) can reposition it.
+    internal var reader: BitReader<Source>
     /// The parsed STREAMINFO block.
     public let streamInfo: StreamInfo
     /// Every metadata block, in stream order, including STREAMINFO.
     public let metadata: [MetadataBlock]
-    /// Whether MD5 verification is active.
+    /// Whether MD5 verification was requested at construction.
     private let verifyMD5: Bool
     /// Whether an MD5 will actually be computed: verification on AND a
     /// non-zero STREAMINFO MD5.
     private let md5Enabled: Bool
+    /// Whether MD5 verification is active. Starts as `md5Enabled`; a seek or
+    /// resync disables it, because the digest is only meaningful for a
+    /// whole-stream decode from sample 0. `internal` for the seek machinery.
+    internal var md5Active: Bool
     private var md5 = MD5()
 
     /// `true` once the whole stream has been decoded (and, if requested, MD5
     /// verified).
-    public private(set) var isAtEnd = false
+    public internal(set) var isAtEnd = false
 
     /// Whether the decoded audio's MD5 matched STREAMINFO. `nil` while the
-    /// stream is unfinished, when verification was disabled, or when STREAMINFO
-    /// carried an all-zero (unknown) MD5.
-    public private(set) var md5Verified: Bool?
+    /// stream is unfinished, when verification was disabled, when STREAMINFO
+    /// carried an all-zero (unknown) MD5, or after the stream was seeked or
+    /// resynced.
+    public internal(set) var md5Verified: Bool?
 
     /// Byte offset of the first frame header. Seek-table offsets are relative
     /// to this position (RFC 9639 §8.5); recorded for the seekable decoder.
     public private(set) var firstFrameOffset: Int64 = 0
 
-    private var frameIndex: UInt64 = 0
-    private var sampleIndex: Int64 = 0
+    /// The seek table, if the stream carries one. Used by the seekable
+    /// decoder to jump straight to the frame at or before a target sample.
+    internal let seekTable: SeekTable?
+
+    /// The coded number of the last frame decoded without error (frame number
+    /// for fixed blocking, first-sample number for variable), or -1 before any
+    /// frame. Used by `resync()` for coded-number plausibility (spec
+    /// Appendix I).
+    internal var lastCodedNumber: Int64 = -1
+
+    internal var frameIndex: UInt64 = 0
+    internal var sampleIndex: Int64 = 0
 
     /// Creates a decoder over `source`, consuming it. Metadata is parsed
     /// eagerly; pass `verifyMD5: false` to skip the integrity hash (streaming
@@ -66,7 +83,16 @@ public struct FLACStreamDecoder<Source: ByteSource> {
         self.streamInfo = info
         self.metadata = blocks
         self.md5Enabled = verifyMD5 && info.md5.contains(where: { $0 != 0 })
+        self.md5Active = self.md5Enabled
+        self.seekTable = Self.extractSeekTable(from: blocks)
         self.firstFrameOffset = reader.bitPosition / 8
+    }
+
+    private static func extractSeekTable(from blocks: [MetadataBlock]) -> SeekTable? {
+        for block in blocks {
+            if case .seekTable(let table) = block { return table }
+        }
+        return nil
     }
 
     /// Decodes the next frame, or returns `nil` at a clean end of stream.
@@ -86,7 +112,7 @@ public struct FLACStreamDecoder<Source: ByteSource> {
 
         guard let header = try FrameReader.readHeader(streamInfo: streamInfo, from: &reader) else {
             isAtEnd = true
-            if md5Enabled {
+            if md5Active {
                 let digest = md5.finalize()
                 guard digest == streamInfo.md5 else {
                     throw FLACError.md5Mismatch
@@ -166,8 +192,9 @@ public struct FLACStreamDecoder<Source: ByteSource> {
 
         frameIndex += 1
         sampleIndex += Int64(blockSize)
+        lastCodedNumber = Int64(bitPattern: header.codedNumber)
 
-        if md5Enabled {
+        if md5Active {
             md5AppendPlanar(channels, bitDepth: header.bitDepth, into: &md5)
         }
 

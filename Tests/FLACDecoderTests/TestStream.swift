@@ -33,9 +33,13 @@ enum TestStream {
         /// Rate code override; nil uses the 44.1 kHz code. Use `0b0000` to
         /// defer the rate to STREAMINFO (e.g. non-audio rate-0 streams).
         var rateCode: Int? = nil
+        /// When non-nil, the frame uses variable blocking and the coded
+        /// number is this first-sample number (RFC 9639 §9.1.5).
+        var sampleNumber: UInt64? = nil
     }
 
-    /// Builds a complete stream: `fLaC` + STREAMINFO + frames.
+    /// Builds a complete stream: `fLaC` + STREAMINFO (+ optional SEEKTABLE) +
+    /// frames.
     static func makeStream(
         minBlockSize: Int,
         maxBlockSize: Int,
@@ -44,7 +48,8 @@ enum TestStream {
         bitDepth: Int,
         totalSamples: Int64,
         md5: [UInt8],
-        frames: [Frame]
+        frames: [Frame],
+        seekTable: SeekTable? = nil
     ) -> [UInt8] {
         var bytes = [UInt8]([0x66, 0x4C, 0x61, 0x43]) // "fLaC"
         bytes.append(contentsOf: streamInfoBlock(
@@ -54,12 +59,41 @@ enum TestStream {
             channelCount: channelCount,
             bitDepth: bitDepth,
             totalSamples: totalSamples,
-            md5: md5
+            md5: md5,
+            isLast: seekTable == nil
         ))
+        if let table = seekTable {
+            bytes.append(contentsOf: seekTableBlock(table))
+        }
         for frame in frames {
             bytes.append(contentsOf: frameBytes(frame))
         }
         return bytes
+    }
+
+    static func seekTableBlock(_ table: SeekTable) -> [UInt8] {
+        var w = BitWriter()
+        w.writeBit(1) // last metadata block
+        w.writeBits(3, 7) // SEEKTABLE
+        w.writeBits(UInt64(table.points.count * 18), 24)
+        for point in table.points {
+            w.writeBitsWide(point.sampleNumber, 64)
+            w.writeBitsWide(point.byteOffset, 64)
+            w.writeBits(UInt64(point.frameSamples), 16)
+        }
+        return w.bytes
+    }
+
+    /// Byte offset of each frame's header, relative to the first frame
+    /// header — the offsets a seek table must record (RFC 9639 §8.5).
+    static func frameOffsets(_ frames: [Frame]) -> [Int64] {
+        var offsets: [Int64] = []
+        var acc: Int64 = 0
+        for frame in frames {
+            offsets.append(acc)
+            acc += Int64(frameBytes(frame).count)
+        }
+        return offsets
     }
 
     static func streamInfoBlock(
@@ -69,10 +103,11 @@ enum TestStream {
         channelCount: Int,
         bitDepth: Int,
         totalSamples: Int64,
-        md5: [UInt8]
+        md5: [UInt8],
+        isLast: Bool = true
     ) -> [UInt8] {
         var w = BitWriter()
-        w.writeBit(1) // last metadata block
+        w.writeBit(isLast ? 1 : 0)
         w.writeBits(0, 7) // STREAMINFO
         w.writeBits(34, 24)
         w.writeBits(UInt64(minBlockSize), 16)
@@ -90,7 +125,7 @@ enum TestStream {
     static func frameBytes(_ frame: Frame) -> [UInt8] {
         var w = BitWriter()
         w.writeBits(0b111111111111100, 15) // sync
-        w.writeBit(0) // fixed blocking
+        w.writeBit(frame.sampleNumber == nil ? 0 : 1) // blocking strategy
         let blockCode: Int
         if frame.blockSize == 192 { blockCode = 0b0001 }
         else if let common = FrameCoding.blockSizeCode(for: frame.blockSize) { blockCode = common }
@@ -111,7 +146,7 @@ enum TestStream {
         }
         w.writeBits(UInt64(depthCode), 3)
         w.writeBit(0) // reserved
-        writeCodedNumber(frame.frameNumber, into: &w)
+        writeCodedNumber(frame.sampleNumber ?? frame.frameNumber, into: &w)
         if blockCode == 0b0110 {
             w.writeBits(UInt64(frame.blockSize - 1), 8)
         } else if blockCode == 0b0111 {

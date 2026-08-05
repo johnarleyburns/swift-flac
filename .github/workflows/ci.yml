@@ -52,7 +52,7 @@ jobs:
         run: swift build -Xswiftc -strict-concurrency=complete -Xswiftc -warnings-as-errors
 
   interop:
-    name: Interop & ratio benchmark
+    name: Interop & conformance corpus
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -61,5 +61,5 @@ jobs:
           swift-version: "6.1"
       - name: Install reference flac tool
         run: sudo apt-get update && sudo apt-get install -y flac
-      - name: Interop tests
-        run: FLAC_BIN=$(which flac) swift test --filter 'Interop|RatioBenchmark'
+      - name: Interop & conformance tests
+        run: FLAC_BIN=$(which flac) FLAC_CORPUS=Tests/Fixtures/corpus swift test --filter 'Interop|Conformance'

@@ -123,6 +123,64 @@ import Testing
         #expect(pcm == [zero, zero, zero])
     }
 
+    // MARK: - Variable block size (sample-number coded frames)
+
+    @Test func variableBlockSizeDecodesWithSampleNumbers() throws {
+        // Frames of different sizes (common and uncommon block-size codes)
+        // with the coded number carrying each frame's first-sample number
+        // (RFC 9639 §9.1.5).
+        let f0 = ramp(0, 192)
+        let f1 = ramp(-300, 512)
+        let f2 = ramp(100, 100)
+        let f3 = ramp(5000, 4096)
+        let bytes = TestStream.makeStream(
+            minBlockSize: 100, maxBlockSize: 4096,
+            sampleRate: 44100, channelCount: 1, bitDepth: 16,
+            totalSamples: 4900, md5: Self.zeroMD5,
+            frames: [
+                .init(frameNumber: 0, blockSize: 192, channelCode: 0b0000,
+                      subframes: [(f0, 16)], modes: [.fixed2], bitDepth: 16,
+                      sampleNumber: 0),
+                .init(frameNumber: 1, blockSize: 512, channelCode: 0b0000,
+                      subframes: [(f1, 16)], modes: [.fixed2], bitDepth: 16,
+                      sampleNumber: 192),
+                .init(frameNumber: 2, blockSize: 100, channelCode: 0b0000,
+                      subframes: [(f2, 16)], modes: [.fixed2], bitDepth: 16,
+                      sampleNumber: 704),
+                .init(frameNumber: 3, blockSize: 4096, channelCode: 0b0000,
+                      subframes: [(f3, 16)], modes: [.fixed2], bitDepth: 16,
+                      sampleNumber: 804),
+            ]
+        )
+        let (decoder, pcm) = try decodeAll(bytes)
+        #expect(pcm == [f0 + f1 + f2 + f3])
+        #expect(decoder.isAtEnd)
+    }
+
+    @Test func variableBlockSizeSampleNumberMismatchRejected() throws {
+        // The second frame claims first sample 100 but the first frame had
+        // 192 samples: the expected sample number is 192.
+        let f = ramp(0, 16)
+        let bytes = TestStream.makeStream(
+            minBlockSize: 16, maxBlockSize: 16,
+            sampleRate: 44100, channelCount: 1, bitDepth: 16,
+            totalSamples: 32, md5: Self.zeroMD5,
+            frames: [
+                .init(frameNumber: 0, blockSize: 16, channelCode: 0b0000,
+                      subframes: [(f, 16)], modes: [.verbatim], bitDepth: 16,
+                      sampleNumber: 0),
+                .init(frameNumber: 1, blockSize: 16, channelCode: 0b0000,
+                      subframes: [(f, 16)], modes: [.verbatim], bitDepth: 16,
+                      sampleNumber: 100),
+            ]
+        )
+        var decoder = try FLACStreamDecoder(source: InMemorySource(bytes))
+        _ = try decoder.nextBlock()
+        #expect(throws: FLACError.invalidFrameHeader("sample number 100 != expected 16")) {
+            _ = try decoder.nextBlock()
+        }
+    }
+
     // MARK: - Validation and errors
 
     @Test func notFLACRejected() throws {
