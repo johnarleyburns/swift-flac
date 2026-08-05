@@ -1,12 +1,33 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
+import Foundation
 import Testing
 @testable import FLACDecoder
 @testable import FLACModel
+@testable import FLACPrimitives
 
 /// CR-2: the decoder must reproduce the exact values of the three worked
 /// decoding examples in RFC 9639 Appendix D — STREAMINFO fields, decoded PCM,
 /// and MD5 verification.
 @Suite struct ConformanceTests {
+
+    /// Test-environment helpers for gated suites (spec §40, §45).
+    enum Env {
+        /// The conformance-corpus directory: `FLAC_CORPUS` when set and
+        /// present, else the committed fixtures under Tests/Fixtures/corpus.
+        /// Nil disables the corpus suite.
+        static var corpusDir: String? {
+            if let dir = ProcessInfo.processInfo.environment["FLAC_CORPUS"],
+               FileManager.default.fileExists(atPath: dir) {
+                return dir
+            }
+            let root = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent() // Tests/FLACConformanceTests
+                .deletingLastPathComponent() // Tests
+                .deletingLastPathComponent() // package root
+            let fixtures = root.appendingPathComponent("Tests/Fixtures/corpus").path
+            return FileManager.default.fileExists(atPath: fixtures) ? fixtures : nil
+        }
+    }
 
     func decodeAll(_ bytes: [UInt8]) throws -> (decoder: FLACStreamDecoder<InMemorySource>, pcm: [[Int32]]) {
         var decoder = try FLACStreamDecoder(source: InMemorySource(bytes))
@@ -105,6 +126,34 @@ import Testing
         var decoder = try FLACStreamDecoder(source: InMemorySource(bytes))
         #expect(throws: FLACError.md5Mismatch) {
             while try decoder.nextBlock() != nil {}
+        }
+    }
+
+    /// CR-1: every file in the conformance corpus must decode with the
+    /// STREAMINFO MD5 verifying (the corpus's own MD5 is the oracle). Gated
+    /// on `FLAC_CORPUS` or the committed fixtures under Tests/Fixtures/corpus
+    /// (spec §45, Appendix J).
+    @Test(.enabled(if: Env.corpusDir != nil))
+    func decoderConformanceCorpus() throws {
+        let dir = try #require(Env.corpusDir)
+        let files = try FileManager.default.contentsOfDirectory(atPath: dir)
+            .filter { $0.hasSuffix(".flac") }
+            .sorted()
+        #expect(!files.isEmpty, "corpus directory \(dir) contains no .flac files")
+        for file in files {
+            let url = URL(fileURLWithPath: dir).appendingPathComponent(file)
+            let bytes = try [UInt8](Data(contentsOf: url))
+            var decoder = try FLACStreamDecoder(source: InMemorySource(bytes))
+            var produced = [[Int32]](repeating: [], count: decoder.streamInfo.channelCount)
+            while let block = try decoder.nextBlock() {
+                for c in 0..<produced.count { produced[c] += block.channels[c] }
+            }
+            // Corpus files carry a known MD5 in STREAMINFO; verification is
+            // the oracle. (Files with an all-zero/unknown MD5 are skipped.)
+            if decoder.streamInfo.md5.contains(where: { $0 != 0 }) {
+                #expect(decoder.md5Verified == true, "MD5 mismatch decoding \(file)")
+            }
+            _ = produced
         }
     }
 }

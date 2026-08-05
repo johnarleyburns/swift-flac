@@ -51,7 +51,7 @@ let package = Package(
         ),
         .testTarget(
             name: "FLACDecoderTests",
-            dependencies: ["FLACDecoder"],
+            dependencies: ["FLACDecoder", "FLACPrimitives"],
             swiftSettings: strict
         ),
         .testTarget(

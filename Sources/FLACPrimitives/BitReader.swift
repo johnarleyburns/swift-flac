@@ -222,4 +222,25 @@ public struct BitReader<Source: ByteSource> {
             trackConsumed(tail, drop)
         }
     }
+
+    /// Repositions the reader at an absolute byte offset (seekable sources
+    /// only): seeks the underlying source and discards all buffered state, so
+    /// subsequent reads come from the new position. `bitPosition` is set to
+    /// `offset * 8`, keeping it an absolute bit offset. Any partially-consumed
+    /// byte tracking is reset along with the buffers.
+    public mutating func reposition(toByteOffset offset: Int64) throws where Source: SeekableByteSource {
+        try source.seek(toByteOffset: offset)
+        bufferCount = 0
+        bufferIndex = 0
+        acc = 0
+        accBits = 0
+        partialByte = 0
+        partialBits = 0
+        bitPosition = offset * 8
+    }
+}
+
+extension BitReader where Source: SeekableByteSource {
+    /// The total length of the underlying source in bytes.
+    public var sourceLength: Int64 { source.length }
 }
