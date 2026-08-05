@@ -18,7 +18,7 @@ let package = Package(
         // Umbrella: re-exports the codec layers so consumers write `import FLAC`.
         .target(
             name: "FLAC",
-            dependencies: ["FLACPrimitives", "FLACModel"],
+            dependencies: ["FLACPrimitives", "FLACModel", "FLACDecoder"],
             swiftSettings: strict
         ),
         // Layer 0: pure algorithms over bytes and bits. No Foundation.
@@ -32,6 +32,12 @@ let package = Package(
             dependencies: ["FLACPrimitives"],
             swiftSettings: strict
         ),
+        // Layer 2a: the decoder. Imports Primitives + Model; never the encoder.
+        .target(
+            name: "FLACDecoder",
+            dependencies: ["FLACPrimitives", "FLACModel"],
+            swiftSettings: strict
+        ),
 
         .testTarget(
             name: "FLACPrimitivesTests",
@@ -41,6 +47,21 @@ let package = Package(
         .testTarget(
             name: "FLACModelTests",
             dependencies: ["FLACModel", "FLACPrimitives"],
+            swiftSettings: strict
+        ),
+        .testTarget(
+            name: "FLACDecoderTests",
+            dependencies: ["FLACDecoder"],
+            swiftSettings: strict
+        ),
+        .testTarget(
+            name: "FLACConformanceTests",
+            dependencies: ["FLACDecoder"],
+            swiftSettings: strict
+        ),
+        .testTarget(
+            name: "FLACInteropTests",
+            dependencies: ["FLACDecoder", "FLACPrimitives"],
             swiftSettings: strict
         ),
     ]

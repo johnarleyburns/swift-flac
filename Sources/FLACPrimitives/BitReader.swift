@@ -132,14 +132,78 @@ public struct BitReader<Source: ByteSource> {
     }
 
     /// Reads `count` bytes. Throws `truncated` if the stream ends first.
+    ///
+    /// The returned array is never pre-allocated to the full declared size:
+    /// capacity grows only as bytes actually arrive, so a stream that
+    /// *declares* a huge length but carries few bytes throws `truncated`
+    /// without a proportionally huge allocation (spec §48, Q.12).
     public mutating func readBytes(_ count: Int) throws -> [UInt8] {
         precondition(count >= 0, "readBytes count must be non-negative")
         var out = [UInt8]()
-        out.reserveCapacity(count)
+        out.reserveCapacity(Swift.min(count, 1 << 16))
         for _ in 0..<count {
             out.append(UInt8(truncatingIfNeeded: try readBits(8)))
         }
         return out
+    }
+
+    /// Skips `count` bits without materializing them. Fires `onByteConsumed`
+    /// for any completed bytes (like `readBits`), so byte accounting stays
+    /// exact. Throws `truncated` if the stream ends first.
+    public mutating func skipBits(_ count: Int) throws {
+        precondition(count >= 0, "skipBits count must be non-negative")
+        var remaining = count
+        while remaining > 0 {
+            if accBits == 0 {
+                let before = accBits
+                try refill()
+                if accBits == before {
+                    throw FLACError.truncated(expected: remaining, got: 0)
+                }
+            }
+            let take = Swift.min(accBits, remaining)
+            let value = (acc >> UInt64(accBits - take)) & ((UInt64(1) << UInt64(take)) - 1)
+            accBits -= take
+            acc &= (UInt64(1) << UInt64(accBits)) - 1
+            bitPosition += Int64(take)
+            trackConsumed(value, take)
+            remaining -= take
+        }
+    }
+
+    /// Skips `count` whole bytes without materializing them. The reader MUST
+    /// be byte-aligned (all metadata/frame structures the codec skips are
+    /// byte-aligned); skipping does not fire `onByteConsumed`. Throws
+    /// `truncated` if the stream ends first.
+    public mutating func skipBytes(_ count: Int) throws {
+        precondition(count >= 0, "skipBytes count must be non-negative")
+        var remaining = count
+        // Drain whole bytes already sitting in the accumulator.
+        while accBits >= 8 && remaining > 0 {
+            accBits -= 8
+            acc &= (UInt64(1) << UInt64(accBits)) - 1
+            bitPosition += 8
+            remaining -= 1
+        }
+        // Any leftover partial byte would break alignment; callers guarantee
+        // a byte-aligned position (asserted here as a programmer error).
+        precondition(accBits == 0, "skipBytes requires byte alignment")
+        while remaining > 0 {
+            if bufferIndex == bufferCount {
+                let read = try buffer.withUnsafeMutableBytes { raw in
+                    try source.read(into: raw)
+                }
+                bufferIndex = 0
+                bufferCount = read
+                if read == 0 {
+                    throw FLACError.truncated(expected: 8, got: 0)
+                }
+            }
+            let take = Swift.min(remaining, bufferCount - bufferIndex)
+            bufferIndex += take
+            remaining -= take
+            bitPosition += Int64(take) * 8
+        }
     }
 
     /// Drops bits to the next byte boundary without reading further bytes,
