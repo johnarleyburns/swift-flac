@@ -11,10 +11,15 @@ import Testing
 @testable import FLACModel
 @testable import FLACPrimitives
 
-@Suite(.enabled(if: ProcessInfo.processInfo.environment["FLAC_BIN"] != nil))
-struct InteropTests {
+/// CR-5 (partial, Phase 1): files produced by the reference `flac` tool must
+/// decode on our decoder to PCM identical to the input, with MD5 verification
+/// succeeding. Gated on `FLAC_BIN` — tests return early (not fail) when the
+/// reference tool is absent, so the core suite runs anywhere.
+@Suite struct InteropTests {
 
-    let flacBinary = ProcessInfo.processInfo.environment["FLAC_BIN"]!
+    func flacBinary() -> String? {
+        ProcessInfo.processInfo.environment["FLAC_BIN"]
+    }
 
     // MARK: - Reference encode → our decode
 
@@ -28,9 +33,10 @@ struct InteropTests {
 
     @Test(arguments: flagMatrix)
     func referenceEncodeDecodesOnOurs(_ flags: String) throws {
+        guard let binary = flacBinary() else { return }
         let channels = generatePCM(channels: 2, frames: 100_000)
         let wav = wavFromPCM(channels)
-        let flacBytes = try runFlacEncode(wav, flags: flags)
+        let flacBytes = try runFlacEncode(wav, flags: flags, binary: binary)
 
         var decoder = try FLACStreamDecoder(source: InMemorySource(flacBytes))
         #expect(decoder.streamInfo.sampleRate == 44100)
@@ -46,17 +52,18 @@ struct InteropTests {
     }
 
     @Test func referenceVariableBlockSizeDecodes() throws {
-        // `--variable-block-size` was removed in flac 1.5.0 (spec targets the
-        // pinned reference; CI's apt flac 1.4.x still ships it).
-        let version = try flacVersion()
-        if version >= (1, 5) {
-            print("skipping variable-block-size interop: flac \(version.0).\(version.1) lacks the flag")
+        guard let binary = flacBinary() else { return }
+        // `--variable-block-size` was removed in newer reference builds; skip
+        // (not fail) when the installed tool lacks the flag.
+        guard try supportsVariableBlockSize(binary) else {
+            print("skipping variable-block-size interop: flac lacks the flag")
             return
         }
         let channels = generatePCM(channels: 2, frames: 60_000)
         let flacBytes = try runFlacEncode(
             wavFromPCM(channels),
-            flags: "--lax --variable-block-size -8"
+            flags: "--lax --variable-block-size -8",
+            binary: binary
         )
         var decoder = try FLACStreamDecoder(source: InMemorySource(flacBytes))
         var out = [[Int32]](repeating: [], count: 2)
@@ -67,30 +74,26 @@ struct InteropTests {
         #expect(decoder.md5Verified == true)
     }
 
-    func flacVersion() throws -> (Int, Int) {
+    func supportsVariableBlockSize(_ binary: String) throws -> Bool {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: flacBinary)
-        process.arguments = ["--version"]
+        process.executableURL = URL(fileURLWithPath: binary)
+        process.arguments = ["--help"]
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
         try process.run()
         process.waitUntilExit()
         let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        // e.g. "flac 1.4.3" or "flac 1.5.0"
-        if let match = output.range(of: #"flac (\d+)\.(\d+)"#, options: .regularExpression) {
-            let numbers = output[match].split(separator: " ").last!.split(separator: ".")
-            return (Int(numbers[0]) ?? 0, Int(numbers[1]) ?? 0)
-        }
-        return (0, 0)
+        return output.contains("variable-block-size")
     }
 
     @Test func referenceOutputEqualsOurDecodeOfSamples() throws {
+        guard let binary = flacBinary() else { return }
         // Decode a reference file with the reference decoder and with ours;
         // both must equal the input PCM.
         let channels = generatePCM(channels: 1, frames: 50_000)
-        let flacBytes = try runFlacEncode(wavFromPCM(channels), flags: "-8")
-        let refWAV = try runFlacDecode(flacBytes)
+        let flacBytes = try runFlacEncode(wavFromPCM(channels), flags: "-8", binary: binary)
+        let refWAV = try runFlacDecode(flacBytes, binary: binary)
 
         var decoder = try FLACStreamDecoder(source: InMemorySource(flacBytes))
         var out = [[Int32]](repeating: [], count: 1)
@@ -197,25 +200,25 @@ struct InteropTests {
     }
 
     /// Runs `flac <flags> -f -o out.flac in.wav` and returns the .flac bytes.
-    func runFlacEncode(_ wav: [UInt8], flags: String) throws -> [UInt8] {
+    func runFlacEncode(_ wav: [UInt8], flags: String, binary: String) throws -> [UInt8] {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let inURL = dir.appendingPathComponent("in.wav")
         let outURL = dir.appendingPathComponent("out.flac")
         try Data(wav).write(to: inURL)
-        try shell([flacBinary] + flags.split(separator: " ").map(String.init)
+        try shell([binary] + flags.split(separator: " ").map(String.init)
             + ["-f", "-o", outURL.path, inURL.path])
         return try [UInt8](Data(contentsOf: outURL))
     }
 
     /// Runs `flac -d -f -o out.wav in.flac` and returns the decoded WAV bytes.
-    func runFlacDecode(_ flacBytes: [UInt8]) throws -> [UInt8] {
+    func runFlacDecode(_ flacBytes: [UInt8], binary: String) throws -> [UInt8] {
         let dir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
         let inURL = dir.appendingPathComponent("in.flac")
         let outURL = dir.appendingPathComponent("out.wav")
         try Data(flacBytes).write(to: inURL)
-        try shell([flacBinary, "-d", "-f", "-o", outURL.path, inURL.path])
+        try shell([binary, "-d", "-f", "-o", outURL.path, inURL.path])
         return try [UInt8](Data(contentsOf: outURL))
     }
 

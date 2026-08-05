@@ -161,7 +161,9 @@ public struct BitReader<Source: ByteSource> {
                     throw FLACError.truncated(expected: remaining, got: 0)
                 }
             }
-            let take = Swift.min(accBits, remaining)
+            // Cap the chunk at 57: the accumulator can hold up to 64 bits
+            // after a refill, and masking/shifting 64 bits would trap.
+            let take = Swift.min(accBits, remaining, 57)
             let value = (acc >> UInt64(accBits - take)) & ((UInt64(1) << UInt64(take)) - 1)
             accBits -= take
             acc &= (UInt64(1) << UInt64(accBits)) - 1
@@ -186,8 +188,10 @@ public struct BitReader<Source: ByteSource> {
             remaining -= 1
         }
         // Any leftover partial byte would break alignment; callers guarantee
-        // a byte-aligned position (asserted here as a programmer error).
-        precondition(accBits == 0, "skipBytes requires byte alignment")
+        // a byte-aligned position (asserted here as a programmer error). The
+        // accumulator may legitimately hold whole buffered bytes (the reader
+        // refills in bulk), so only the low bits matter.
+        precondition(accBits % 8 == 0, "skipBytes requires byte alignment")
         while remaining > 0 {
             if bufferIndex == bufferCount {
                 let read = try buffer.withUnsafeMutableBytes { raw in

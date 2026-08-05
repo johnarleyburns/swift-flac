@@ -219,7 +219,7 @@ import Testing
         // isCDDA bit + 2071 reserved bits + track count 8 bits: 1 + 2071 + 8 = 2080 bits = 260 bytes.
         var w = BitWriter()
         w.writeBit(1) // is CD-DA
-        w.writeBits(0, 2071)
+        writeZeroBits(2071, into: &w)
         w.writeBits(1, 8) // one track (plus the lead-out would make 2; keep 1 for brevity)
         w.alignToByte()
         body.append(contentsOf: w.bytes)
@@ -232,7 +232,7 @@ import Testing
         for byte in Array("USABC1234567".utf8) { t.writeBits(UInt64(byte), 8) }
         t.writeBit(1) // audio
         t.writeBit(0) // no pre-emphasis
-        t.writeBits(0, 110)
+        writeZeroBits(110, into: &t)
         t.writeBits(1, 8) // 1 index point
         t.writeBitsWide(0, 64) // index offset
         t.writeBits(1, 8) // index number
@@ -301,5 +301,15 @@ import Testing
             out.append(UInt8((value >> UInt64(shift)) & 0xFF))
         }
         return out
+    }
+
+    /// Writes `count` zero bits in ≤57-bit chunks (the writer's per-call cap).
+    func writeZeroBits(_ count: Int, into w: inout BitWriter) {
+        var remaining = count
+        while remaining > 0 {
+            let chunk = Swift.min(remaining, 57)
+            w.writeBits(0, chunk)
+            remaining -= chunk
+        }
     }
 }
