@@ -1,8 +1,4 @@
-import Foundation
-
-public struct FLAC {
-    public private(set) var text = "Hello, World!"
-
-    public init() {
-    }
-}
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// The `FLAC` umbrella: one import for the whole codec.
+@_exported import FLACPrimitives
+@_exported import FLACModel

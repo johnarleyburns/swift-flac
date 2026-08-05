@@ -1,19 +1,52 @@
-// swift-tools-version: 5.9
+// swift-tools-version: 6.0
+// SPDX-License-Identifier: LGPL-3.0-or-later
 import PackageDescription
 
 let package = Package(
-    name: "swift-flac",
+    name: "SwiftFlac",
     platforms: [
-        .macOS(.v13),
-        .iOS(.v16),
-        .tvOS(.v16),
-        .watchOS(.v9)
+        .iOS(.v17),
+        .macOS(.v14),
+        .watchOS(.v10),
+        .tvOS(.v17),
+        .visionOS(.v1),
     ],
     products: [
-        .library(name: "FLAC", targets: ["FLAC"])
+        .library(name: "FLAC", targets: ["FLAC"]),
     ],
     targets: [
-        .target(name: "FLAC"),
-        .testTarget(name: "FLACTests", dependencies: ["FLAC"])
+        // Umbrella: re-exports the codec layers so consumers write `import FLAC`.
+        .target(
+            name: "FLAC",
+            dependencies: ["FLACPrimitives", "FLACModel"],
+            swiftSettings: strict
+        ),
+        // Layer 0: pure algorithms over bytes and bits. No Foundation.
+        .target(
+            name: "FLACPrimitives",
+            swiftSettings: strict
+        ),
+        // Layer 1: typed model of every format entity. No Foundation.
+        .target(
+            name: "FLACModel",
+            dependencies: ["FLACPrimitives"],
+            swiftSettings: strict
+        ),
+
+        .testTarget(
+            name: "FLACPrimitivesTests",
+            dependencies: ["FLACPrimitives"],
+            swiftSettings: strict
+        ),
+        .testTarget(
+            name: "FLACModelTests",
+            dependencies: ["FLACModel", "FLACPrimitives"],
+            swiftSettings: strict
+        ),
     ]
 )
+
+let strict: [SwiftSetting] = [
+    .enableUpcomingFeature("StrictConcurrency"),
+    .unsafeFlags(["-warnings-as-errors"], .when(configuration: .debug)),
+]
