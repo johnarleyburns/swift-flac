@@ -8,17 +8,38 @@
 import Foundation
 import Testing
 @testable import FLACDecoder
+@testable import FLACEncoder
 @testable import FLACModel
 @testable import FLACPrimitives
 
-/// CR-5 (partial, Phase 1): files produced by the reference `flac` tool must
-/// decode on our decoder to PCM identical to the input, with MD5 verification
-/// succeeding. Gated on `FLAC_BIN` — tests return early (not fail) when the
-/// reference tool is absent, so the core suite runs anywhere.
+/// CR-4/CR-5 (Phase 3): files produced by the reference `flac` tool decode on
+/// our decoder, and files produced by our encoder decode on the reference
+/// tool — PCM identical to the input in both directions. Gated on `FLAC_BIN`
+/// — tests return early (not fail) when the reference tool is absent, so the
+/// core suite runs anywhere.
 @Suite struct InteropTests {
 
     func flacBinary() -> String? {
         ProcessInfo.processInfo.environment["FLAC_BIN"]
+    }
+
+    // MARK: - Our encode → reference decode (CR-4)
+
+    /// Our fixed-only encoder's output must decode on the reference tool to
+    /// exactly the input PCM (spec §46).
+    @Test(arguments: [FLACEncodeOptions.Preset.fastest, .fast, .default, .high, .maximum])
+    func ourEncodeDecodesOnReference(_ preset: FLACEncodeOptions.Preset) throws {
+        guard let binary = flacBinary() else { return }
+        let fmt = FLACStreamFormat(sampleRate: 44100, channelCount: 2, bitDepth: 16)
+        let pcm = generatePCM(channels: 2, frames: 100_000)
+        var opts = FLACEncodeOptions(preset: preset)
+        opts.seekTable = .everyNSamples(8192)
+        var sink = InMemorySink()
+        try FLACStreamEncoder.encode(
+            PCMBlock(format: fmt, channels: pcm), options: opts, to: &sink
+        )
+        let decodedWAV = try runFlacDecode(sink.bytes, binary: binary)
+        #expect(pcmFromWAV(decodedWAV) == pcm, "preset \(preset)")
     }
 
     // MARK: - Reference encode → our decode
