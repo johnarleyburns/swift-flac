@@ -3,3 +3,4 @@
 @_exported import FLACPrimitives
 @_exported import FLACModel
 @_exported import FLACDecoder
+@_exported import FLACEncoder
