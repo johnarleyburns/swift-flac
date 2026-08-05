@@ -1,25 +1,15 @@
-# swift-flac
+# SwiftFlac
 
-A pure Swift library for reading and writing FLAC (Free Lossless Audio Codec) files.
+A pure-Swift, zero-dependency implementation of the Free Lossless Audio Codec
+(FLAC), derived from the normative RFC 9639 specification. No C code, no
+Foundation in the codec path, Swift 6 strict concurrency, deterministic output.
+
+## Status
+
+Under active development per the implementation spec in
+[`docs/plans/SWIFTFLAC_IMPLEMENTATION_SPEC.md`](docs/plans/SWIFTFLAC_IMPLEMENTATION_SPEC.md).
+Phases land on `main` in order; each phase's CI gates must be green.
 
 ## License
 
-This library is licensed under the GNU Lesser General Public License v3.0. See [LICENSE](LICENSE) for details.
-
-## Usage
-
-```swift
-import FLAC
-
-let decoder = FLAC()
-```
-
-## Installation
-
-Add to your `Package.swift`:
-
-```swift
-dependencies: [
-    .package(url: "https://github.com/johnarleyburns/swift-flac.git", from: "0.1.0")
-]
-```
+LGPL-3.0-or-later. See [LICENSE](LICENSE).
