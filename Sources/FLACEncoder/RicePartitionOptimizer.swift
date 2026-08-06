@@ -181,7 +181,10 @@ enum RicePartitionOptimizer {
         var bestM = 0
         var bestCost = Int.max
         for m in 0...maxM {
-            let cost = count * (paramBits + 1 + m) + Int(suffix[m] >> UInt64(m))
+            // The parameter field costs `paramBits` once per partition; each
+            // sample then costs its unary quotient + terminating bit + the
+            // m-bit remainder (spec §35.1).
+            let cost = paramBits + count * (1 + m) + Int(suffix[m] >> UInt64(m))
             if cost < bestCost { bestCost = cost; bestM = m }
         }
 

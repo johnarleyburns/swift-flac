@@ -61,5 +61,5 @@ jobs:
           swift-version: "6.1"
       - name: Install reference flac tool
         run: sudo apt-get update && sudo apt-get install -y flac
-      - name: Interop & conformance tests
-        run: FLAC_BIN=$(which flac) FLAC_CORPUS=Tests/Fixtures/corpus swift test --filter 'Interop|Conformance'
+      - name: Interop, ratio benchmark & conformance tests
+        run: FLAC_BIN=$(which flac) FLAC_CORPUS=Tests/Fixtures/corpus swift test --filter 'Interop|RatioBenchmark|Conformance'
