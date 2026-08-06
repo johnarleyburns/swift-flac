@@ -3,9 +3,9 @@ import FLACModel
 import FLACPrimitives
 
 /// A streaming FLAC encoder (spec §21.3, §38): buffers interchannel PCM into
-/// fixed-size blocks, encodes each frame with the fixed predictors
-/// (CONSTANT / VERBATIM / FIXED 0–4, Rice-coded residuals; LPC arrives in
-/// Phase 4), optionally evaluates stereo decorrelation, and writes the
+/// fixed-size blocks, encodes each frame — CONSTANT / VERBATIM / FIXED 0–4 /
+/// LPC 1–32 with Rice-coded residuals, and the full §34 linear-prediction
+/// pipeline — optionally evaluates stereo decorrelation, and writes the
 /// metadata region — STREAMINFO, VORBIS_COMMENT, PICTUREs, SEEKTABLE,
 /// PADDING — with the seek-table and STREAMINFO fields backfilled at
 /// `finish`.
@@ -224,27 +224,25 @@ public struct FLACStreamEncoder {
     }
 
     /// Encodes one frame: the stereo-decorrelation decision (§36.2), the
-    /// frame header (§31.2), the subframes, and the footer CRC-16.
+    /// frame header (§31.2), the subframes, and the footer CRC-16. Each
+    /// channel's subframe is costed exactly once (the LPC pipeline is the
+    /// hot path); the winning blocks are written directly.
     private func encodeFrame(channels: [[Int32]], blockSize: Int) throws -> [UInt8] {
         let assignment: ChannelAssignment
+        var blocks: [SubframeEncoder.Block]
         if format.channelCount == 2, resolved.evaluateStereoDecorrelation,
            format.bitDepth <= 30 {
-            assignment = try bestStereoAssignment(channels: channels, blockSize: blockSize)
+            (assignment, blocks) = try bestStereoBlocks(channels: channels, blockSize: blockSize)
         } else {
             assignment = .independent(channelCount: format.channelCount)
-        }
-
-        // Subframes in wire order for the chosen assignment.
-        var wire: [[Int32]] = channels
-        switch assignment {
-        case .leftSide:
-            wire = [channels[0], side(channels)]
-        case .sideRight:
-            wire = [side(channels), channels[1]]
-        case .midSide:
-            wire = [mid(channels), side(channels)]
-        case .mono, .independent:
-            break
+            blocks = []
+            blocks.reserveCapacity(format.channelCount)
+            for channel in channels {
+                blocks.append(try SubframeEncoder.costBlock(
+                    samples: channel, bitDepth: format.bitDepth,
+                    blockSize: blockSize, options: resolved
+                ))
+            }
         }
 
         var w = BitWriter()
@@ -256,12 +254,8 @@ public struct FLACStreamEncoder {
             frameNumber: frameNumber,
             into: &w
         )
-        for (index, channel) in wire.enumerated() {
-            let depth = format.bitDepth + (index == assignment.sideChannelIndex ? 1 : 0)
-            _ = try SubframeEncoder.encode(
-                samples: channel, bitDepth: depth, blockSize: blockSize,
-                options: resolved, into: &w
-            )
+        for block in blocks {
+            SubframeEncoder.write(block, into: &w)
         }
         w.alignToByte()
         var crc = CRC16()
@@ -271,16 +265,17 @@ public struct FLACStreamEncoder {
     }
 
     /// The stereo pairing with the smallest sum of the two subframe costs
-    /// (spec §36.2): independent, left-side, side-right, or mid-side.
-    private func bestStereoAssignment(
+    /// (spec §36.2): independent, left-side, side-right, or mid-side. The
+    /// four channels are costed once each and reused across the pairings, and
+    /// the winning pair's blocks are returned ready to write.
+    private func bestStereoBlocks(
         channels: [[Int32]], blockSize: Int
-    ) throws -> ChannelAssignment {
+    ) throws -> (ChannelAssignment, [SubframeEncoder.Block]) {
         let depth = format.bitDepth
-        func cost(_ samples: [Int32], _ d: Int) throws -> Int {
-            var scratch = BitWriter()
-            return try SubframeEncoder.encode(
+        func cost(_ samples: [Int32], _ d: Int) throws -> SubframeEncoder.Block {
+            try SubframeEncoder.costBlock(
                 samples: samples, bitDepth: d, blockSize: blockSize,
-                options: resolved, into: &scratch
+                options: resolved
             )
         }
         let lc = try cost(channels[0], depth)
@@ -288,14 +283,14 @@ public struct FLACStreamEncoder {
         let mc = try cost(mid(channels), depth)
         let sc = try cost(side(channels), depth + 1)
 
-        var best = (lc + rc, ChannelAssignment.independent(channelCount: 2))
-        let leftSide = lc + sc
-        if leftSide < best.0 { best = (leftSide, .leftSide) }
-        let sideRight = sc + rc
-        if sideRight < best.0 { best = (sideRight, .sideRight) }
-        let midSide = mc + sc
-        if midSide < best.0 { best = (midSide, .midSide) }
-        return best.1
+        var best = (lc.totalBits + rc.totalBits, ChannelAssignment.independent(channelCount: 2), [lc, rc])
+        let leftSide = lc.totalBits + sc.totalBits
+        if leftSide < best.0 { best = (leftSide, .leftSide, [lc, sc]) }
+        let sideRight = sc.totalBits + rc.totalBits
+        if sideRight < best.0 { best = (sideRight, .sideRight, [sc, rc]) }
+        let midSide = mc.totalBits + sc.totalBits
+        if midSide < best.0 { best = (midSide, .midSide, [mc, sc]) }
+        return (best.1, best.2)
     }
 
     private func mid(_ channels: [[Int32]]) -> [Int32] {
@@ -588,6 +583,12 @@ public struct FLACStreamEncoder {
         guard options.paddingBytes >= 0 else {
             throw FLACError.inputOutOfRange("paddingBytes must be non-negative")
         }
+        if let order = options.maxLPCOrder, !(0...32).contains(order) {
+            throw FLACError.inputOutOfRange("maxLPCOrder must be in 0...32")
+        }
+        if let precision = options.qlpCoeffPrecision, !(1...15).contains(precision) {
+            throw FLACError.inputOutOfRange("qlpCoeffPrecision must be in 1...15")
+        }
         let subset = options.forceSubset ?? (format.sampleRate <= 48_000)
         if subset, format.sampleRate <= 48_000, options.blockSize > 4608 {
             throw FLACError.unsupported(
@@ -619,33 +620,78 @@ public struct FLACStreamEncoder {
     }
 
     private static func resolve(format: FLACStreamFormat, options: FLACEncodeOptions) -> ResolvedEncodeOptions {
+        // Preset levers (spec §39, Appendix D). `.maximum` targets `flac -8`
+        // parity: exhaustive order search, a window set, exhaustive precision
+        // search, and the full Rice partition-order budget.
+        let presetLPCOrder: Int
         let presetRiceOrder: Int
         let presetExactOrders: Int
+        let presetExactLPCOrders: Int
+        let presetWindows: [Apodization]
+        let presetExhaustiveModel: Bool
+        let presetExhaustivePrecision: Bool
         switch options.preset {
         case .fastest:
+            presetLPCOrder = 0
             presetRiceOrder = 3
             presetExactOrders = 1
+            presetExactLPCOrders = 1
+            presetWindows = []
+            presetExhaustiveModel = false
+            presetExhaustivePrecision = false
         case .fast:
+            presetLPCOrder = 8
             presetRiceOrder = 4
             presetExactOrders = 1
+            presetExactLPCOrders = 1
+            presetWindows = [.tukey(0.5)]
+            presetExhaustiveModel = false
+            presetExhaustivePrecision = false
         case .default:
+            presetLPCOrder = 8
             presetRiceOrder = 5
             presetExactOrders = 2
+            presetExactLPCOrders = 1
+            presetWindows = [.tukey(0.5)]
+            presetExhaustiveModel = false
+            presetExhaustivePrecision = false
         case .high:
+            presetLPCOrder = 12
             presetRiceOrder = 6
             presetExactOrders = 3
+            presetExactLPCOrders = 3
+            presetWindows = [.tukey(0.5)]
+            presetExhaustiveModel = false
+            presetExhaustivePrecision = false
         case .maximum:
+            presetLPCOrder = 32
             presetRiceOrder = 8
             presetExactOrders = 5
+            presetExactLPCOrders = 1
+            presetWindows = [.tukey(0.5), .subdivideTukey(parts: 2)]
+            presetExhaustiveModel = true
+            presetExhaustivePrecision = true
         }
+        var lpcOrder = options.maxLPCOrder ?? presetLPCOrder
         var riceOrder = options.maxRicePartitionOrder ?? presetRiceOrder
         let subset = options.forceSubset ?? (format.sampleRate <= 48_000)
-        if subset { riceOrder = min(riceOrder, 8) }
+        if subset {
+            // Streamable-subset caps (spec §18, Appendix H): order ≤ 12 and
+            // partition order ≤ 8 for rates ≤ 48 kHz, regardless of preset.
+            if format.sampleRate <= 48_000 { lpcOrder = min(lpcOrder, 12) }
+            riceOrder = min(riceOrder, 8)
+        }
+        lpcOrder = max(0, lpcOrder)
         return ResolvedEncodeOptions(
             blockSize: options.blockSize,
-            maxLPCOrder: 0, // LPC lands in Phase 4; fixed-only until then.
+            maxLPCOrder: lpcOrder,
+            apodizations: options.apodization ?? presetWindows,
+            exhaustiveModelSearch: options.exhaustiveModelSearch ?? presetExhaustiveModel,
+            qlpCoeffPrecision: options.qlpCoeffPrecision,
+            exhaustivePrecisionSearch: options.exhaustivePrecisionSearch ?? presetExhaustivePrecision,
             maxRicePartitionOrder: max(0, riceOrder),
             exactFixedOrderCount: max(1, presetExactOrders),
+            exactLPCOrderCount: max(1, presetExactLPCOrders),
             use5BitRiceParameters: options.use5BitRiceParametersWhenSmaller,
             evaluateStereoDecorrelation: options.evaluateStereoDecorrelation,
             subset: subset,
